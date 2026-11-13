@@ -1023,6 +1023,19 @@ efa_xpu_post_wqe(struct efa_xpu_ep *ep, struct efa_io_tx_wqe *wqe,
 	return efa_xpu_post_wqe_batch(ep, &batch, wqe, context, flags);
 }
 
+FI_XPU_FUNC void
+efa_xpu_set_rx_desc(struct efa_io_rx_desc *rqe, uint64_t addr, size_t len,
+		    uint32_t lkey, uint16_t req_id, int last)
+{
+	rqe->buf_addr_lo = (uint32_t)(addr & 0xFFFFFFFF);
+	rqe->buf_addr_hi = (uint32_t)(addr >> 32);
+	rqe->req_id = req_id;
+	rqe->length = len > UINT16_MAX ? UINT16_MAX : (uint16_t)len;
+	rqe->lkey_ctrl = (lkey & EFA_IO_RX_DESC_LKEY_MASK) |
+			 EFA_IO_RX_DESC_FIRST_MASK |
+			 (last ? EFA_IO_RX_DESC_LAST_MASK : 0);
+}
+
 /**
  * Post one receive descriptor per thread of the batch @g.
  *
@@ -1055,15 +1068,9 @@ efa_xpu_post_rqe_batch(struct efa_xpu_ep *ep, struct efa_xpu_group *g,
 				(uint64_t)(uintptr_t)context;
 		}
 
-		rqe.buf_addr_lo = (uint32_t)((uint64_t)(uintptr_t)buf &
-					     0xFFFFFFFF);
-		rqe.buf_addr_hi = (uint32_t)((uint64_t)(uintptr_t)buf >> 32);
-		rqe.req_id = (uint16_t)((p.slot & ep->rq.queue_mask) |
-					ep->rq.shifted_gen);
-		rqe.length = len > UINT16_MAX ? UINT16_MAX : (uint16_t)len;
-		rqe.lkey_ctrl = (lkey & EFA_IO_RX_DESC_LKEY_MASK) |
-				EFA_IO_RX_DESC_FIRST_MASK |
-				EFA_IO_RX_DESC_LAST_MASK;
+		efa_xpu_set_rx_desc(&rqe, (uint64_t)(uintptr_t)buf, len, lkey,
+				    (uint16_t)((p.slot & ep->rq.queue_mask) |
+					       ep->rq.shifted_gen), 1);
 
 		/* Gathered with memcpy for the reason given in
 		 * efa_xpu_mmio_memcpy_x64(). */
@@ -1094,20 +1101,25 @@ efa_xpu_post_rqe(struct efa_xpu_ep *ep, void *buf, size_t len, uint32_t lkey,
 }
 
 FI_XPU_FUNC void
+efa_xpu_init_meta(struct efa_io_tx_meta_desc *md, uint32_t op_type,
+		  struct efa_xpu_peer *peer)
+{
+	md->ctrl1 = (uint8_t)(EFA_IO_TX_META_DESC_META_DESC_MASK |
+			      (op_type & EFA_IO_TX_META_DESC_OP_TYPE_MASK));
+	md->ctrl2 = (uint8_t)(EFA_IO_TX_META_DESC_FIRST_MASK |
+			      EFA_IO_TX_META_DESC_LAST_MASK |
+			      EFA_IO_TX_META_DESC_COMP_REQ_MASK);
+	md->ah = peer->ahn;
+	md->dest_qp_num = peer->remote_qpn;
+	md->qkey = peer->remote_qkey;
+}
+
+FI_XPU_FUNC void
 efa_xpu_init_wqe(struct efa_io_tx_wqe *wqe,
 		    uint32_t op_type, struct efa_xpu_peer *peer)
 {
 	memset(wqe, 0, sizeof(*wqe));
-
-	wqe->meta.ctrl1 = (uint8_t)(EFA_IO_TX_META_DESC_META_DESC_MASK |
-				    (op_type &
-				     EFA_IO_TX_META_DESC_OP_TYPE_MASK));
-	wqe->meta.ctrl2 = (uint8_t)(EFA_IO_TX_META_DESC_FIRST_MASK |
-				    EFA_IO_TX_META_DESC_LAST_MASK |
-				    EFA_IO_TX_META_DESC_COMP_REQ_MASK);
-	wqe->meta.ah = peer->ahn;
-	wqe->meta.dest_qp_num = peer->remote_qpn;
-	wqe->meta.qkey = peer->remote_qkey;
+	efa_xpu_init_meta(&wqe->meta, op_type, peer);
 }
 
 
@@ -1131,6 +1143,13 @@ efa_xpu_set_buf(struct efa_io_tx_buf_desc *d,
 	d->buf_addr_hi = (uint32_t)(addr >> 32);
 }
 
+FI_XPU_FUNC void
+efa_xpu_set_imm(struct efa_io_tx_meta_desc *md, uint32_t imm)
+{
+	md->immediate_data = imm;
+	md->ctrl1 |= EFA_IO_TX_META_DESC_HAS_IMM_MASK;
+}
+
 /*
  * Build the descriptor of a device data transfer call from its arguments, as
  * both a direct post and a prepared FI_WR work request do.
@@ -1141,10 +1160,8 @@ efa_xpu_wqe_write(struct efa_io_tx_wqe *wqe, struct efa_xpu_peer *peer,
 		  uint64_t key, uint64_t data, uint64_t flags)
 {
 	efa_xpu_init_wqe(wqe, EFA_IO_RDMA_WRITE, peer);
-	if (flags & FI_REMOTE_CQ_DATA) {
-		wqe->meta.ctrl1 |= EFA_IO_TX_META_DESC_HAS_IMM_MASK;
-		wqe->meta.immediate_data = (uint32_t)data;
-	}
+	if (flags & FI_REMOTE_CQ_DATA)
+		efa_xpu_set_imm(&wqe->meta, (uint32_t)data);
 	efa_xpu_set_remote(&wqe->data.rdma_req.remote_mem,
 			   (uint32_t)key, addr, (uint32_t)len);
 	efa_xpu_set_buf(&wqe->data.rdma_req.local_mem[0], lkey,
@@ -1171,10 +1188,8 @@ efa_xpu_wqe_send(struct efa_io_tx_wqe *wqe, struct efa_xpu_peer *peer,
 		 uint64_t flags)
 {
 	efa_xpu_init_wqe(wqe, EFA_IO_SEND, peer);
-	if (flags & FI_REMOTE_CQ_DATA) {
-		wqe->meta.ctrl1 |= EFA_IO_TX_META_DESC_HAS_IMM_MASK;
-		wqe->meta.immediate_data = (uint32_t)data;
-	}
+	if (flags & FI_REMOTE_CQ_DATA)
+		efa_xpu_set_imm(&wqe->meta, (uint32_t)data);
 	efa_xpu_set_buf(&wqe->data.sgl[0], lkey,
 			(uint64_t)(uintptr_t)buf, (uint32_t)len);
 	wqe->meta.length = 1;
@@ -1298,6 +1313,8 @@ efa_xpu_recv(void *ep, void *buf, size_t len, void *desc,
 
 	return efa_xpu_group_leave(&g, ret);
 }
+
+#include "fi_xpu_device_efa_wr.h"
 
 #endif /* FI_XPU_HAVE_EFA */
 
