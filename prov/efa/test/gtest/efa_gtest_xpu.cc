@@ -2421,3 +2421,130 @@ TEST_F(EfaXpuCntrTest, counter_wait_refuses_a_handle_from_an_older_library)
 				       FI_XPU_SHARE_SAFE),
 		  -FI_EOPNOTSUPP);
 }
+
+/* A flush rings what the deferred posts left unrung, in one doorbell. */
+TEST_F(EfaXpuDeviceTest, tx_flush_rings_what_the_deferred_posts_left)
+{
+	for (uint32_t i = 0; i < 3; i++)
+		ASSERT_EQ(post_one(FI_MORE), 0);
+
+	ASSERT_EQ(sq_db, 0u);
+
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE), 0);
+
+	EXPECT_EQ(sq_db, 3u);
+	EXPECT_EQ(dev_ep.sq.db_rung, 3u);
+}
+
+/*
+ * A flush locks pc by flipping its top bit, which a claim tells from an
+ * unlocked pc by its distance from released, across the wrap too.
+ */
+TEST_F(EfaXpuDeviceTest, a_locked_pc_is_told_from_an_unlocked_one)
+{
+	EXPECT_FALSE(efa_xpu_wq_pc_locked(6, 1));
+	EXPECT_TRUE(efa_xpu_wq_pc_locked(6 ^ EFA_XPU_PC_LOCK, 1));
+	EXPECT_FALSE(efa_xpu_wq_pc_locked(3, 0xfffffffeu));
+	EXPECT_TRUE(efa_xpu_wq_pc_locked(3 ^ EFA_XPU_PC_LOCK, 0xfffffffeu));
+}
+
+/* A flush with nothing unrung leaves the doorbell alone. */
+TEST_F(EfaXpuDeviceTest, tx_flush_with_nothing_to_do_rings_nothing)
+{
+	ASSERT_EQ(post_one(0), 0);
+	ASSERT_EQ(sq_db, 1u);
+	sq_db = 0;
+
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE), 0);
+
+	EXPECT_EQ(sq_db, 0u);
+	EXPECT_EQ(dev_ep.sq.db_rung, 1u);
+}
+
+/* The doorbell never goes backwards. */
+TEST_F(EfaXpuDeviceTest, a_flush_behind_the_doorbell_does_not_ring_it_back)
+{
+	dev_ep.sq.pc = 2;
+	dev_ep.sq.released = 2;
+	dev_ep.sq.db_rung = 5;
+	sq_db = 5;
+
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE), 0);
+
+	EXPECT_EQ(sq_db, 5u);
+	EXPECT_EQ(dev_ep.sq.db_rung, 5u);
+}
+
+/* A flush unlocks pc for the next claim. */
+TEST_F(EfaXpuDeviceTest, a_flush_unlocks_pc)
+{
+	ASSERT_EQ(post_one(FI_MORE), 0);
+
+	ASSERT_EQ(efa_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE), 0);
+	EXPECT_EQ(dev_ep.sq.pc, 1u);
+
+	/* Which the next post needs, or it would spin here forever. */
+	ASSERT_EQ(post_one(0), 0);
+	EXPECT_EQ(sq_db, 2u);
+}
+
+TEST_F(EfaXpuDeviceTest, recv_flush_rings_the_receive_doorbell)
+{
+	desc.lkey = 0x21;
+	recv_batch(1, FI_MORE);
+	ASSERT_EQ(rq_db, 0u);
+
+	EXPECT_EQ(efa_xpu_recv_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE), 0);
+
+	EXPECT_EQ(rq_db, 1u);
+	EXPECT_EQ(dev_ep.rq.db_rung, 1u);
+	/* And the send queue's doorbell is a different one. */
+	EXPECT_EQ(sq_db, 0u);
+}
+
+/* Flags are reserved on both. */
+TEST_F(EfaXpuDeviceTest, the_flush_calls_reject_flags)
+{
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, FI_MORE, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE),
+		  -FI_EINVAL);
+	EXPECT_EQ(efa_xpu_recv_flush(&ep_handle, FI_MORE, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE),
+		  -FI_EINVAL);
+}
+
+TEST_F(EfaXpuDeviceTest, the_flush_calls_refuse_a_scope_they_cannot_make_collective)
+{
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, 0, 0x7fff, FI_XPU_SHARE_SAFE),
+		  -FI_EOPNOTSUPP);
+	EXPECT_EQ(efa_xpu_recv_flush(&ep_handle, 0, 0x7fff, FI_XPU_SHARE_SAFE),
+		  -FI_EOPNOTSUPP);
+}
+
+/* A queued request reaches the fabric once a flush rings for it. */
+TEST_F(EfaXpuDeviceTest, a_queued_request_is_rung_by_a_flush)
+{
+	for (int i = 0; i < 4; i++)
+		ASSERT_EQ(post_one(FI_MORE, i), 0);
+
+	ASSERT_EQ(sq_db, 0u);
+
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, FI_XPU_SHARE_SAFE), 0);
+
+	EXPECT_EQ(sq_db, 4u);
+	for (int i = 0; i < 4; i++)
+		EXPECT_EQ(wqe_at(i).meta.req_id, i);
+}
+
+/* One thread posts and flushes with FI_XPU_SHARE_SINGLE, so pc is not locked. */
+TEST_F(EfaXpuDeviceTest, a_single_mode_flush_rings_without_locking_pc)
+{
+	ASSERT_EQ(post_one(FI_MORE, 0, FI_XPU_SHARE_SINGLE), 0);
+	ASSERT_EQ(sq_db, 0u);
+
+	EXPECT_EQ(efa_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM,
+				   FI_XPU_SHARE_SINGLE),
+		  0);
+
+	EXPECT_EQ(sq_db, 1u);
+	EXPECT_EQ(dev_ep.sq.db_rung, 1u);
+	EXPECT_EQ(dev_ep.sq.pc, 1u);
+}
