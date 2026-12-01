@@ -8,6 +8,7 @@
 #include "efa_cntr.h"
 #include "proto/efa_proto_protocol.h"
 #include "efa_data_path_direct.h"
+#include "efa_xpu.h"
 
 int efa_query_max_inline_data(struct ibv_context *ctx, uint32_t flags)
 {
@@ -258,6 +259,9 @@ int efa_base_ep_destruct(struct efa_base_ep *base_ep)
 	/* We need to free the util_ep first to avoid race conditions
 	 * with other threads progressing the cq. */
 	efa_base_ep_close_util_ep(base_ep);
+
+	/* Unmap the QP's rings and doorbells from the XPU before the QP goes. */
+	efa_xpu_ep_detach(base_ep);
 
 	err = efa_base_ep_destruct_qp(base_ep);
 
