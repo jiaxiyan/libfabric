@@ -312,10 +312,12 @@ efa_xpu_wr_queue_tx(void *ep, const void *wr, void *context, int scope,
 		return ret;
 
 	if (g.leader) {
-		struct efa_io_tx_wqe wqe;
+		struct efa_io_tx_wqe_128 wqe;
 
 		memcpy(&wqe, wr, sizeof(wqe));
-		ret = efa_xpu_post_wqe(e, &wqe, context, FI_MORE, sharing_mode);
+		ret = efa_xpu_post_wqe(e, (struct efa_io_tx_wqe *) &wqe,
+				       sizeof(wqe), context, FI_MORE,
+				       sharing_mode);
 	}
 
 	return efa_xpu_group_leave(&g, ret);
