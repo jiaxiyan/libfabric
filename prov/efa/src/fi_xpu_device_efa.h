@@ -1143,10 +1143,18 @@ efa_xpu_set_buf(struct efa_io_tx_buf_desc *d,
 	d->buf_addr_hi = (uint32_t)(addr >> 32);
 }
 
+/*
+ * The immediate as the host writes it: byte swapped from the application's
+ * value, like be32toh() on a little-endian host (efa_send_wr_set_imm_data()).
+ * Written out so the header compiles under CUDA and HIP.
+ */
 FI_XPU_FUNC void
-efa_xpu_set_imm(struct efa_io_tx_meta_desc *md, uint32_t imm)
+efa_xpu_set_imm(struct efa_io_tx_meta_desc *md, uint64_t data)
 {
-	md->immediate_data = imm;
+	uint32_t v = (uint32_t)data;
+
+	md->immediate_data = (v << 24) | ((v & 0xFF00u) << 8) |
+			     ((v >> 8) & 0xFF00u) | (v >> 24);
 	md->ctrl1 |= EFA_IO_TX_META_DESC_HAS_IMM_MASK;
 }
 
@@ -1161,7 +1169,7 @@ efa_xpu_wqe_write(struct efa_io_tx_wqe *wqe, struct efa_xpu_peer *peer,
 {
 	efa_xpu_init_wqe(wqe, EFA_IO_RDMA_WRITE, peer);
 	if (flags & FI_REMOTE_CQ_DATA)
-		efa_xpu_set_imm(&wqe->meta, (uint32_t)data);
+		efa_xpu_set_imm(&wqe->meta, data);
 	efa_xpu_set_remote(&wqe->data.rdma_req.remote_mem,
 			   (uint32_t)key, addr, (uint32_t)len);
 	efa_xpu_set_buf(&wqe->data.rdma_req.local_mem[0], lkey,
@@ -1189,7 +1197,7 @@ efa_xpu_wqe_send(struct efa_io_tx_wqe *wqe, struct efa_xpu_peer *peer,
 {
 	efa_xpu_init_wqe(wqe, EFA_IO_SEND, peer);
 	if (flags & FI_REMOTE_CQ_DATA)
-		efa_xpu_set_imm(&wqe->meta, (uint32_t)data);
+		efa_xpu_set_imm(&wqe->meta, data);
 	efa_xpu_set_buf(&wqe->data.sgl[0], lkey,
 			(uint64_t)(uintptr_t)buf, (uint32_t)len);
 	wqe->meta.length = 1;
