@@ -286,4 +286,80 @@ efa_xpu_wr_prepare(void *ep, const struct fi_wr_attr *attr, void *wr,
 	return efa_xpu_group_leave(&g, ret);
 }
 
+/*
+ * Queue a prepared send or RMA request on the send queue, as the host's
+ * efa_wr_queue_tx() does. The request is const and may be queued by other
+ * threads at once, so only a copy is given what belongs to this queueing: the
+ * phase bit and the request ID, both written by the post. The doorbell is left
+ * to a flush.
+ */
+FI_XPU_FUNC int
+efa_xpu_wr_queue_tx(void *ep, const void *wr, void *context, int scope,
+		    int sharing_mode)
+{
+	struct efa_xpu_ep *e = efa_xpu_ep_resolve(ep);
+	struct efa_xpu_group g;
+	int ret;
+
+	if (!efa_xpu_ep_compat(e))
+		return -FI_EOPNOTSUPP;
+
+	if (!wr)
+		return -FI_EINVAL;
+
+	ret = efa_xpu_group_enter(&g, scope);
+	if (ret)
+		return ret;
+
+	if (g.leader) {
+		struct efa_io_tx_wqe wqe;
+
+		memcpy(&wqe, wr, sizeof(wqe));
+		ret = efa_xpu_post_wqe(e, &wqe, context, FI_MORE, sharing_mode);
+	}
+
+	return efa_xpu_group_leave(&g, ret);
+}
+
+/*
+ * Queue a prepared receive request on the receive queue, as the host's
+ * efa_wr_queue_recv() does. The host takes one slot per descriptor; a thread
+ * here claims one, so a request of more than one descriptor is refused.
+ */
+FI_XPU_FUNC int
+efa_xpu_wr_queue_recv(void *ep, const void *wr, void *context, int scope,
+		      int sharing_mode)
+{
+	struct efa_xpu_ep *e = efa_xpu_ep_resolve(ep);
+	const struct efa_io_rx_desc *prepared = (const struct efa_io_rx_desc *) wr;
+	struct efa_xpu_group g;
+	uint64_t buf;
+	int ret;
+
+	if (!efa_xpu_ep_compat(e))
+		return -FI_EOPNOTSUPP;
+
+	if (!wr)
+		return -FI_EINVAL;
+
+	if (!(prepared[0].lkey_ctrl & EFA_IO_RX_DESC_LAST_MASK))
+		return -FI_EOPNOTSUPP;
+
+	ret = efa_xpu_group_enter(&g, scope);
+	if (ret)
+		return ret;
+
+	buf = ((uint64_t) prepared[0].buf_addr_hi << 32) |
+	      prepared[0].buf_addr_lo;
+
+	if (g.leader)
+		ret = efa_xpu_post_rqe(e, (void *) (uintptr_t) buf,
+				       prepared[0].length,
+				       prepared[0].lkey_ctrl &
+					       EFA_IO_RX_DESC_LKEY_MASK,
+				       context, FI_MORE, sharing_mode);
+
+	return efa_xpu_group_leave(&g, ret);
+}
+
 #endif /* FI_XPU_DEVICE_EFA_WR_H */
