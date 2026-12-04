@@ -219,6 +219,7 @@ struct efa_xpu_wq {
 	uint32_t  pc;		/* slots claimed by posters */
 	uint32_t  released;	/* slots handed off to the next poster */
 	uint32_t  db_rung;	/* last value written to the doorbell */
+	uint32_t  db_lock;	/* orders the doorbell writes */
 	int32_t   init_phase;	/* phase bit of the first pass */
 	uint32_t  queue_mask;	/* entries - 1 */
 	uint32_t  queue_size_shift; /* log2(entries) */
@@ -607,13 +608,48 @@ efa_xpu_wq_batch(struct efa_xpu_wq *wq)
 }
 
 /*
- * What the sharing mode lets a post do about the synchronization that orders
- * posters on a queue. FI_XPU_SHARE_SINGLE promises no other work item is on
- * the object, so it needs none. FI_XPU_SHARE_GROUP promises only the work
- * items of one group are, so its atomics only have to be visible within the
- * group (block scope). Any other mode, and a value this build does not know
- * since the mode cannot be verified, keeps device scope.
+ * What the sharing mode lets a call do about the synchronization that orders
+ * posters and flushers on a queue. FI_XPU_SHARE_SINGLE promises no other work
+ * item is on the object, so it needs none. FI_XPU_SHARE_GROUP promises only
+ * the work items of one group are, so its atomics only have to be visible
+ * within the group (block scope). Any other mode, and a value this build does
+ * not know since the mode cannot be verified, keeps device scope.
  */
+
+/* The doorbell lock: orders the doorbell writes of posters and flushers. */
+FI_XPU_FUNC void
+efa_xpu_wq_db_lock(struct efa_xpu_wq *wq, int sharing_mode)
+{
+	switch (sharing_mode) {
+	case FI_XPU_SHARE_SINGLE:
+		break;
+	case FI_XPU_SHARE_GROUP:
+		while (EFA_XPU_ATOMIC_CAS_BLOCK(&wq->db_lock, 0u, 1u) != 0u)
+			;
+		break;
+	case FI_XPU_SHARE_SAFE:
+	default:
+		while (EFA_XPU_ATOMIC_CAS(&wq->db_lock, 0u, 1u) != 0u)
+			;
+		break;
+	}
+}
+
+FI_XPU_FUNC void
+efa_xpu_wq_db_unlock(struct efa_xpu_wq *wq, int sharing_mode)
+{
+	switch (sharing_mode) {
+	case FI_XPU_SHARE_SINGLE:
+		break;
+	case FI_XPU_SHARE_GROUP:
+		EFA_XPU_ATOMIC_EXCH_BLOCK(&wq->db_lock, 0u);
+		break;
+	case FI_XPU_SHARE_SAFE:
+	default:
+		EFA_XPU_ATOMIC_EXCH(&wq->db_lock, 0u);
+		break;
+	}
+}
 
 /*
  * Claim the @n slots from @base by moving pc past them. Returns 0, or -1 if
@@ -654,14 +690,22 @@ efa_xpu_wq_wait_turn(struct efa_xpu_wq *wq, uint32_t base, int sharing_mode)
 }
 
 /**
- * Ring the doorbell up to, not including, slot @target. Only the turn holder
- * may call this; the descriptors in [db_rung, target) were published by
- * earlier turn holders. @fenced means the caller issued a system fence since
- * observing the turn, which stands in for the first fence below.
+ * Ring the doorbell up to, not including, slot @target. The descriptors in
+ * [db_rung, target) must already be published: a poster calling this holds the
+ * turn, so earlier turn holders published theirs, and a flush rings only as far
+ * as the turn has been handed on. @fenced means the caller issued a system
+ * fence since observing the turn, which stands in for the first fence below.
+ *
+ * A flush rings without a turn and the doorbell must never go backwards, so
+ * the write and the update of db_rung are done under db_lock, and @target is
+ * tested again inside it: whoever held the lock before may have rung past it.
  */
 FI_XPU_FUNC void
-efa_xpu_wq_ring(struct efa_xpu_wq *wq, uint32_t target, int fenced)
+efa_xpu_wq_ring(struct efa_xpu_wq *wq, uint32_t target, int fenced,
+		int sharing_mode)
 {
+	uint32_t db_rung;
+
 	/*
 	 * Acquire half of the handoff: the descriptors were published by
 	 * other threads, so this only keeps the doorbell write from moving
@@ -670,10 +714,34 @@ efa_xpu_wq_ring(struct efa_xpu_wq *wq, uint32_t target, int fenced)
 	if (!fenced)
 		EFA_XPU_FENCE_SYSTEM();
 
-	*wq->db = target;
-	EFA_XPU_FENCE_SYSTEM();	/* order the doorbell MMIO write */
+	efa_xpu_wq_db_lock(wq, sharing_mode);
 
-	EFA_XPU_STORE(&wq->db_rung, target);
+	db_rung = EFA_XPU_LOAD(&wq->db_rung);
+	if ((int32_t)(target - db_rung) > 0) {
+		*wq->db = target;
+		EFA_XPU_FENCE_SYSTEM();	/* order the doorbell MMIO write */
+
+		EFA_XPU_STORE(&wq->db_rung, target);
+	}
+
+	efa_xpu_wq_db_unlock(wq, sharing_mode);
+}
+
+/**
+ * Ring the doorbell for everything written but left unrung. It rings to
+ * released, not to pc: a slot in [released, pc) is claimed and still being
+ * written. Nothing is waited for, so a flush cannot be what a poster is
+ * blocked behind.
+ */
+FI_XPU_FUNC int
+efa_xpu_wq_flush(struct efa_xpu_wq *wq, int sharing_mode)
+{
+	uint32_t target = EFA_XPU_LOAD(&wq->released);
+
+	if (EFA_XPU_LOAD(&wq->db_rung) != target)
+		efa_xpu_wq_ring(wq, target, 0, sharing_mode);
+
+	return 0;
 }
 
 /**
@@ -783,7 +851,8 @@ efa_xpu_wq_claim(struct efa_xpu_wq *wq, struct efa_xpu_group *g,
  * checked at claim time (efa_xpu_wq_claim()).
  */
 FI_XPU_FUNC void
-efa_xpu_wq_wait_room(struct efa_xpu_wq *wq, uint32_t base, uint32_t count)
+efa_xpu_wq_wait_room(struct efa_xpu_wq *wq, uint32_t base, uint32_t count,
+		     int sharing_mode)
 {
 	uint32_t max_batch = efa_xpu_wq_batch(wq);
 	uint32_t next = base + count;
@@ -799,7 +868,7 @@ efa_xpu_wq_wait_room(struct efa_xpu_wq *wq, uint32_t base, uint32_t count)
 			uint32_t db_rung = EFA_XPU_LOAD(&wq->db_rung);
 
 			if (db_rung != base)
-				efa_xpu_wq_ring(wq, base, 0);
+				efa_xpu_wq_ring(wq, base, 0, sharing_mode);
 		}
 	}
 }
@@ -831,7 +900,7 @@ efa_xpu_wq_handoff(struct efa_xpu_wq *wq, uint32_t base, uint32_t count,
 	 * means everything below is written, so one doorbell drains it all.
 	 */
 	if (!defer || (next - db_rung) >= efa_xpu_wq_batch(wq))
-		efa_xpu_wq_ring(wq, next, solo);
+		efa_xpu_wq_ring(wq, next, solo, sharing_mode);
 
 	EFA_XPU_STORE(&wq->released, next);
 }
@@ -873,7 +942,8 @@ struct efa_xpu_post {
 
 FI_XPU_FUNC void
 efa_xpu_post_begin(struct efa_xpu_post *p, struct efa_xpu_wq *wq,
-		   struct efa_xpu_group *g, uint64_t flags, int sharing_mode)
+		   struct efa_xpu_group *g, uint64_t flags,
+		   int sharing_mode)
 {
 	uint32_t base = 0;
 
@@ -920,7 +990,7 @@ efa_xpu_post_open(struct efa_xpu_post *p)
 	 * so the batch waits once here instead of once per thread.
 	 */
 	if (g->leader)
-		efa_xpu_wq_wait_room(p->wq, p->chunk_base, size);
+		efa_xpu_wq_wait_room(p->wq, p->chunk_base, size, p->sharing_mode);
 	efa_xpu_group_sync(g);
 
 	p->active = ((uint32_t)g->rank >= first &&
@@ -1286,7 +1356,7 @@ efa_xpu_wqe_send(struct efa_io_tx_wqe *wqe, struct efa_xpu_peer *peer,
 
 /*
  * Device-side data transfer operations. The sharing mode decides how much a
- * post synchronizes with other threads (see efa_xpu_wq_claim_slots()).
+ * post synchronizes with other threads (see efa_xpu_wq_db_lock()).
  */
 FI_XPU_FUNC int
 efa_xpu_write(void *ep, const void *buf, size_t len, void *desc,

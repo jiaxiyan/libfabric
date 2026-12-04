@@ -446,3 +446,104 @@ TEST_F(EfaXpuWrTest, queue_tx_on_a_wide_queue_strides_and_keeps_the_whole_reques
 		  efa_test_wr_op_type_send());
 	EXPECT_EQ(sq_ring[2 * wide - 1], 0xab);
 }
+
+TEST_F(EfaXpuWrTest, tx_flush_rings_the_queued_send)
+{
+	build_send();
+	ASSERT_EQ(fi_xpu_wr_prepare(&ep_handle, &dev_attr, dev_wr.data(),
+				    &dev_len, FI_XPU_WORK_ITEM, 0),
+		  0);
+	ASSERT_EQ(fi_xpu_wr_queue_tx(&ep_handle, dev_wr.data(), nullptr,
+				     FI_XPU_WORK_ITEM, 0),
+		  0);
+	ASSERT_EQ(sq_db, 0u);
+
+	EXPECT_EQ(fi_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, 0), 0);
+	EXPECT_EQ(sq_db, 1u);
+}
+
+TEST_F(EfaXpuWrTest, tx_flush_without_queued_work_rings_nothing)
+{
+	EXPECT_EQ(fi_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, 0), 0);
+	EXPECT_EQ(sq_db, 0u);
+}
+
+TEST_F(EfaXpuWrTest, recv_flush_rings_the_queued_recv)
+{
+	build_recv();
+	ASSERT_EQ(fi_xpu_wr_prepare(&ep_handle, &dev_attr, dev_wr.data(),
+				    &dev_len, FI_XPU_WORK_ITEM, 0),
+		  0);
+	ASSERT_EQ(fi_xpu_wr_queue_recv(&ep_handle, dev_wr.data(), nullptr,
+				       FI_XPU_WORK_ITEM, 0),
+		  0);
+	ASSERT_EQ(rq_db, 0u);
+
+	EXPECT_EQ(fi_xpu_recv_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, 0), 0);
+	EXPECT_EQ(rq_db, 1u);
+}
+
+TEST_F(EfaXpuWrTest, recv_flush_rejects_endpoint_without_receive_queue)
+{
+	dev_ep.rq.db = nullptr;
+
+	EXPECT_EQ(fi_xpu_recv_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, 0),
+		  -FI_EOPNOTSUPP);
+}
+
+TEST_F(EfaXpuWrTest, single_sharing_mode_posts_and_flushes_without_synchronizing)
+{
+	dev_ep.sq.pc = 2;
+	dev_ep.sq.released = 0;
+	dev_ep.sq.db_lock = 1;
+	build_send();
+	ASSERT_EQ(fi_xpu_wr_prepare(&ep_handle, &dev_attr, dev_wr.data(),
+				    &dev_len, FI_XPU_WORK_ITEM,
+				    FI_XPU_SHARE_SINGLE),
+		  0);
+
+	ASSERT_EQ(fi_xpu_wr_queue_tx(&ep_handle, dev_wr.data(), nullptr,
+				     FI_XPU_WORK_ITEM, FI_XPU_SHARE_SINGLE),
+		  0);
+	EXPECT_EQ(dev_ep.sq.pc, 3u);
+	EXPECT_EQ(dev_ep.sq.released, 3u);
+
+	ASSERT_EQ(fi_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM,
+				  FI_XPU_SHARE_SINGLE),
+		  0);
+	EXPECT_EQ(sq_db, 3u);
+	EXPECT_EQ(dev_ep.sq.db_lock, 1u);
+}
+
+class EfaXpuWrSharingTest : public EfaXpuWrTestBase, public TestWithParam<int>
+{
+	protected:
+	void SetUp() override { ASSERT_NO_FATAL_FAILURE(construct()); }
+	void TearDown() override { teardown(); }
+};
+
+TEST_P(EfaXpuWrSharingTest, queue_tx_and_flush_release_the_doorbell_lock)
+{
+	build_send();
+	ASSERT_EQ(fi_xpu_wr_prepare(&ep_handle, &dev_attr, dev_wr.data(),
+				    &dev_len, FI_XPU_WORK_ITEM, GetParam()),
+		  0);
+
+	ASSERT_EQ(fi_xpu_wr_queue_tx(&ep_handle, dev_wr.data(), nullptr,
+				     FI_XPU_WORK_ITEM, GetParam()),
+		  0);
+	ASSERT_EQ(fi_xpu_tx_flush(&ep_handle, 0, FI_XPU_WORK_ITEM, GetParam()),
+		  0);
+
+	EXPECT_EQ(sq_db, 1u);
+	EXPECT_EQ(dev_ep.sq.pc, 1u);
+	EXPECT_EQ(dev_ep.sq.released, 1u);
+	EXPECT_EQ(dev_ep.sq.db_lock, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+	, EfaXpuWrSharingTest,
+	Values(FI_XPU_SHARE_SAFE, FI_XPU_SHARE_GROUP),
+	[](const testing::TestParamInfo<int> &info) {
+		return info.param == FI_XPU_SHARE_SAFE ? "safe" : "group";
+	});
