@@ -665,10 +665,13 @@ elsewhere or for an `iface` the HMEM layer has not initialized, *-FI_EBUSY* for
 a second one). Device memory and device mappings go through the `fi_xpu_ops`
 callbacks in `fi_xpu_attr`, or the HMEM layer for its `iface` and `device` when
 they are not given. `fi_xpu_ctx_query`, where the direct data path is in use,
-reports *FI_XPU_CAP_EP*, and *FI_XPU_CAP_CNTR* where an *FI_XPU* counter can be
-opened (see *Counter* below); its `av_addr_size` is
+reports *FI_XPU_CAP_EP* and *FI_XPU_CAP_WR*, and *FI_XPU_CAP_CNTR* where an
+*FI_XPU* counter can be opened (see *Counter* below); its `av_addr_size` is
 `sizeof(struct efa_xpu_peer)` and its `mr_desc_size`
-`sizeof(struct efa_xpu_desc)`.
+`sizeof(struct efa_xpu_desc)`. For an application that requested API version
+2.8 or later, its `max_tx_wr_desc_size` and `max_rx_wr_desc_size` are the
+`ep_attr->max_tx_wr_size` and `max_rx_wr_size` that `fi_getinfo` reports; an
+earlier application sizes its work request buffers from those.
 
 *Endpoint*
 : Open with *FI_XPU* in the `fi_endpoint2` flags and `ep_attr->xpu_ctx` set.
@@ -707,8 +710,11 @@ and frees its handle, so kernels must stop posting to it first.
 
 A kernel includes `rdma/fi_xpu_device.h`. EFA implements `fi_xpu_send`,
 `fi_xpu_recv`, `fi_xpu_write`, `fi_xpu_read`, `fi_xpu_wr_prepare`,
-`fi_xpu_cntr_read`, `fi_xpu_cntr_readerr` and `fi_xpu_cntr_wait`; every other
-device call, including the CQ reads, returns *-FI_ENOSYS*. Message and RMA size
+`fi_xpu_wr_queue_tx`, `fi_xpu_wr_queue_recv`, `fi_xpu_tx_flush`,
+`fi_xpu_recv_flush`, `fi_xpu_cntr_read`, `fi_xpu_cntr_readerr` and
+`fi_xpu_cntr_wait`; every other device call, including the CQ reads, the
+`fi_xpu_wr_modify_*` calls, `fi_xpu_wr_queue_trecv` and `fi_xpu_trecv_flush`,
+returns *-FI_ENOSYS*. Message and RMA size
 limits are the host's (*FI_OPT_MAX_MSG_SIZE*, *FI_OPT_MAX_RMA_SIZE*); a receive
 length above 65535 is clamped as on the host. Posts honor *FI_MORE* and
 *FI_REMOTE_CQ_DATA* (32-bit immediate data) and always generate a completion.
@@ -719,8 +725,11 @@ operation for the group, as `fi_xpu`(3) specifies: the group meets at a barrier,
 the leader performs it, and every thread returns the leader's result, so what
 the group wrote before the call is visible to it. At *FI_XPU_WORK_ITEM*, lanes
 of a warp that post to the same endpoint at once are batched and post together.
-*FI_MORE* defers the doorbell only if every lane of the batch passes it, and
-there is no device flush, so the last post of a series must not pass *FI_MORE*.
+*FI_MORE* defers the doorbell only if every lane of the batch passes it.
+`fi_xpu_wr_queue_tx` and `fi_xpu_wr_queue_recv` never ring it, as on the host.
+Deferred work reaches the NIC when a later post rings, or when
+`fi_xpu_tx_flush` or `fi_xpu_recv_flush` rings for it; a kernel that never
+does either leaves it in the queue.
 A post passing *FI_XPU_SHARE_GROUP* or *FI_XPU_SHARE_SINGLE* claims its queue
 slots with a narrower atomic, or a plain store, than *FI_XPU_SHARE_SAFE* does.
 

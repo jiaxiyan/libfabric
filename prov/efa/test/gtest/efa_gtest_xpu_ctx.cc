@@ -62,7 +62,8 @@ TEST_F(EfaXpuCtxTest, opens_queries_and_closes_on_efa_direct)
 	/* Resources whose device calls exist, where the direct data path is in
 	 * use. */
 #if HAVE_EFA_DATA_PATH_DIRECT
-	uint64_t caps = efa_test_xpu_device_support() ? FI_XPU_CAP_EP : 0;
+	uint64_t caps = efa_test_xpu_device_support() ?
+				FI_XPU_CAP_EP | FI_XPU_CAP_WR : 0;
 	if (caps && efa_test_xpu_cntr_support())
 		caps |= FI_XPU_CAP_CNTR;
 	EXPECT_EQ(ctx_attr.caps, caps);
@@ -74,6 +75,38 @@ TEST_F(EfaXpuCtxTest, opens_queries_and_closes_on_efa_direct)
 
 	EXPECT_EQ(fi_close(&ctx->fid), 0);
 	ctx = nullptr;
+}
+
+TEST_F(EfaXpuCtxTest, ctx_query_reports_the_work_request_sizes_from_2_8)
+{
+	struct fi_xpu_ctx_attr ctx_attr = {};
+
+	ASSERT_NO_FATAL_FAILURE(efa_test_resource_construct_api_version(
+		&resource,
+		efa_test_alloc_default_hints(FI_EP_RDM, EFA_DIRECT_FABRIC_NAME),
+		FI_VERSION(2, 8)));
+	attr.iface = FI_HMEM_SYSTEM;
+	ASSERT_EQ(fi_xpu_ctx(resource.domain, &attr, &ctx, NULL), 0);
+	ASSERT_EQ(fi_xpu_ctx_query(ctx, &ctx_attr), 0);
+
+	EXPECT_EQ(ctx_attr.max_tx_wr_desc_size,
+		  resource.info->ep_attr->max_tx_wr_size);
+	EXPECT_EQ(ctx_attr.max_rx_wr_desc_size,
+		  resource.info->ep_attr->max_rx_wr_size);
+}
+
+TEST_F(EfaXpuCtxTest, ctx_query_leaves_the_work_request_sizes_before_2_8)
+{
+	struct fi_xpu_ctx_attr ctx_attr = {};
+
+	ASSERT_NO_FATAL_FAILURE(construct(EFA_DIRECT_FABRIC_NAME));
+	ASSERT_EQ(fi_xpu_ctx(resource.domain, &attr, &ctx, NULL), 0);
+	ctx_attr.max_tx_wr_desc_size = 0xdead;
+	ctx_attr.max_rx_wr_desc_size = 0xbeef;
+	ASSERT_EQ(fi_xpu_ctx_query(ctx, &ctx_attr), 0);
+
+	EXPECT_EQ(ctx_attr.max_tx_wr_desc_size, 0xdeadu);
+	EXPECT_EQ(ctx_attr.max_rx_wr_desc_size, 0xbeefu);
 }
 
 /*

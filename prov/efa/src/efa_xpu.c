@@ -13,6 +13,7 @@
 #include "efa_cntr.h"
 #include "efa_av.h"
 #include "efa_mr.h"
+#include "efa_wr.h"
 #include "efa_xpu.h"
 
 /*
@@ -30,14 +31,16 @@ static int efa_xpu_ctx_query(struct fid_xpu_ctx *ctx,
 {
 	struct efa_xpu_ctx *xctx;
 	struct efa_domain *domain;
+	uint32_t api_version;
 
 	if (!ctx || !attr)
 		return -FI_EINVAL;
 
 	xctx = container_of(ctx, struct efa_xpu_ctx, ctx);
 	domain = xctx->domain;
+	api_version = domain->util_domain.fabric->fabric_fid.api_version;
 	attr->caps = efa_device_support_data_path_direct(domain->device) ?
-		     FI_XPU_CAP_EP : 0;
+		     FI_XPU_CAP_EP | FI_XPU_CAP_WR : 0;
 #if HAVE_EFADV_CREATE_COMP_CNTR
 	/*
 	 * An FI_XPU counter is a hardware counter, which opens only where the
@@ -53,6 +56,13 @@ static int efa_xpu_ctx_query(struct fid_xpu_ctx *ctx,
 #endif
 	attr->av_addr_size = sizeof(struct efa_xpu_peer);
 	attr->mr_desc_size = sizeof(struct efa_xpu_desc);
+
+	/* The struct gained these in 2.8; an earlier caller has no room. */
+	if (FI_VERSION_GE(api_version, FI_VERSION(2, 8))) {
+		attr->max_tx_wr_desc_size = efa_wr_tx_size();
+		attr->max_rx_wr_desc_size =
+			efa_wr_rx_size(domain->device->efa_attr.max_rq_sge);
+	}
 	return 0;
 }
 
