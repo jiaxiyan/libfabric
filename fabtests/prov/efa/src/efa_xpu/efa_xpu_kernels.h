@@ -109,6 +109,15 @@ int ft_efa_xpu_set_eps(int eps);
 int ft_efa_xpu_set_share(int share);
 
 /*
+ * ft_efa_xpu_set_wr - Give the kernels per-issuer work request slots (--use-wr):
+ * issuer i prepares its operation into @tx + i * @tx_stride, or its receive
+ * into @rx + i * @rx_stride, once, then queues and flushes it every iteration.
+ * NULL slots restore the direct calls. With them set, the scope refusal check
+ * covers the work request calls too. Returns 0 on success.
+ */
+int ft_efa_xpu_set_wr(void *tx, size_t tx_stride, void *rx, size_t rx_stride);
+
+/*
  * ft_efa_xpu_last_run_ns - Device time of the last run's main kernel, in ns,
  * or 0 if it was not timed; reading it clears it.
  */

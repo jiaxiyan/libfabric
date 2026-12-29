@@ -102,6 +102,17 @@ static size_t mr_desc_size;
 /* XPU context query attributes */
 static struct fi_xpu_ctx_attr xpu_ctx_attr;
 
+/*
+ * --use-wr: per-issuer work request slots in device memory, which the kernels
+ * prepare into once and then queue from every iteration (ft_efa_xpu_set_wr()).
+ * The strides are the sizes fi_getinfo() reports: fi_xpu_ctx_query() reports
+ * the same two only to an application that asked for 2.8, and this test asks
+ * for 2.7.
+ */
+static bool gda_use_wr;
+static void *dev_wr_tx;
+static void *dev_wr_rx;
+
 /* Device-side opcode passed to the XPU kernel:
  * 0=send, 1=write, 2=writedata (write with imm), 3=read */
 static int gda_op;
@@ -208,6 +219,12 @@ enum {
 	LONG_OPT_TX_DEPTH,
 	LONG_OPT_SHARE,
 	LONG_OPT_LAT_LOCAL,
+	/*
+	 * Not the shared harness's --use-wr-api, which sets FI_WR in the hints
+	 * and reroutes the host posts; this one only changes what the kernels
+	 * call.
+	 */
+	LONG_OPT_XPU_USE_WR,
 };
 
 #define XPU_LOG(fmt, ...)						\
@@ -344,6 +361,40 @@ static int export_av_addr(void)
 	free(addr_buf);
 	XPU_LOG("  dev_av_addr=%p size=%zu x %d", dev_av_addr, av_addr_size,
 		xpu_issuers());
+	return 0;
+}
+
+/* One work request slot per issuer, for the kernels to prepare into. */
+static int alloc_wr_bufs(void)
+{
+	size_t tx_stride = fi->ep_attr->max_tx_wr_size;
+	size_t rx_stride = fi->ep_attr->max_rx_wr_size;
+	size_t issuers = (size_t) xpu_issuers();
+
+	if (!(xpu_ctx_attr.caps & FI_XPU_CAP_WR)) {
+		FT_ERR("the XPU context does not report FI_XPU_CAP_WR");
+		return -FI_EOPNOTSUPP;
+	}
+	if (!tx_stride || !rx_stride) {
+		FT_ERR("the endpoint reports no work request sizes "
+		       "(tx %zu, rx %zu)", tx_stride, rx_stride);
+		return -FI_EOPNOTSUPP;
+	}
+
+	if (ft_cuda_alloc(opts.device, &dev_wr_tx, tx_stride * issuers) !=
+		    FI_SUCCESS ||
+	    ft_cuda_alloc(opts.device, &dev_wr_rx, rx_stride * issuers) !=
+		    FI_SUCCESS) {
+		FT_ERR("cudaMalloc for the work requests failed");
+		return -FI_ENOMEM;
+	}
+	if (ft_efa_xpu_set_wr(dev_wr_tx, tx_stride, dev_wr_rx, rx_stride)) {
+		FT_ERR("setting the kernels' work request slots failed");
+		return -FI_EIO;
+	}
+
+	XPU_LOG("  dev_wr_tx=%p x %zu, dev_wr_rx=%p x %zu, %zu issuers",
+		dev_wr_tx, tx_stride, dev_wr_rx, rx_stride, issuers);
 	return 0;
 }
 
@@ -1106,6 +1157,8 @@ int main(int argc, char **argv)
 				 LONG_OPT_SHARE},
 				{"lat-local", no_argument, NULL,
 				 LONG_OPT_LAT_LOCAL},
+				{"use-wr", no_argument, NULL,
+				 LONG_OPT_XPU_USE_WR},
 				{0, 0, 0, 0}
 			    }, NULL)) != -1) {
 		switch (op) {
@@ -1141,6 +1194,9 @@ int main(int argc, char **argv)
 		case LONG_OPT_LAT_LOCAL:
 			run_latency = true;
 			lat_local = true;
+			break;
+		case LONG_OPT_XPU_USE_WR:
+			gda_use_wr = true;
 			break;
 		case LONG_OPT_SHARE:
 			if (!strcasecmp(optarg, "safe"))
@@ -1224,6 +1280,11 @@ int main(int argc, char **argv)
 				"endpoints per side; issuer i posts on endpoint "
 				"i % n to the peer's endpoint i % n, so adjacent "
 				"work item lanes post to different QPs (default 1)");
+			FT_PRINT_OPTS_USAGE("--use-wr",
+				"prepare each issuer's operation once with "
+				"fi_xpu_wr_prepare, then queue and flush it "
+				"every iteration instead of making the direct "
+				"call");
 			return EXIT_FAILURE;
 		}
 	}
@@ -1542,10 +1603,19 @@ int main(int argc, char **argv)
 	if (ret)
 		goto out;
 
+	if (gda_use_wr) {
+		XPU_LOG("step 12f: allocate the per-issuer work requests");
+		ret = alloc_wr_bufs();
+		if (ret)
+			goto out;
+	}
+
 	printf("EFA XPU GPU Direct Async Test\n");
 	printf("  Operation: %s\n", xpu_op_str());
 	printf("  Mode: %s\n", run_latency ? "latency" : "bandwidth");
 	printf("  Completions read on: %s\n", host_cq ? "host" : "device");
+	printf("  Posts: %s\n", gda_use_wr ? "prepared work requests" :
+					     "direct calls");
 	printf("  Scope: %s, threads/block: %d, blocks: %d\n",
 	       scope_str(gda_scope), gda_threads, gda_blocks);
 	if (run_latency && xpu_issuers() > 1)
@@ -1615,6 +1685,10 @@ out:
 	 * they close first, in ft_close_fids() order; the context then closes
 	 * before ft_free_res() takes the domain.
 	 */
+	if (dev_wr_tx)
+		ft_cuda_free(dev_wr_tx);
+	if (dev_wr_rx)
+		ft_cuda_free(dev_wr_rx);
 	xpu_close_extra_eps();
 	FT_CLOSE_FID(ep);
 	FT_CLOSE_FID(rxcq);

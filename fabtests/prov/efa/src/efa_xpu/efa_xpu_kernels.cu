@@ -81,6 +81,158 @@ int ft_efa_xpu_set_eps(int eps)
 }
 
 /*
+ * --use-wr: per-issuer work request slots. Each issuer formats its operation
+ * once with fi_xpu_wr_prepare() into its own slot, since a request holds that
+ * issuer's buffer chunk and peer address, then queues it every iteration. The
+ * queue calls never write to the request, so one serves every iteration. NULL
+ * slots mean the kernels make the direct calls.
+ */
+struct ft_efa_xpu_wr_bufs {
+	char	*tx;
+	size_t	tx_stride;
+	char	*rx;
+	size_t	rx_stride;
+};
+
+__device__ struct ft_efa_xpu_wr_bufs ft_efa_xpu_wr;
+
+/*
+ * Whether the slots are set, on the host. The posting kernels are templates on
+ * it, so a run of direct calls launches code with no work request path in it.
+ */
+static bool ft_efa_xpu_use_wr;
+
+int ft_efa_xpu_set_wr(void *tx, size_t tx_stride, void *rx, size_t rx_stride)
+{
+	struct ft_efa_xpu_wr_bufs wr = { (char *) tx, tx_stride,
+					 (char *) rx, rx_stride };
+
+	if (cudaMemcpyToSymbol(ft_efa_xpu_wr, &wr, sizeof(wr)) != cudaSuccess)
+		return -1;
+	ft_efa_xpu_use_wr = tx != NULL;
+	return 0;
+}
+
+#define FT_EFA_XPU_LAUNCH(kernel, grid, block, stream, ...)			\
+	do {									\
+		if (ft_efa_xpu_use_wr)						\
+			kernel<true><<<grid, block, 0, stream>>>(__VA_ARGS__);	\
+		else								\
+			kernel<false><<<grid, block, 0, stream>>>(__VA_ARGS__);\
+	} while (0)
+
+/* Issuer @me's transmit work request slot, or NULL without --use-wr. */
+__device__ static void *ft_efa_xpu_tx_wr(int me)
+{
+	return ft_efa_xpu_wr.tx ?
+	       ft_efa_xpu_wr.tx + (size_t) me * ft_efa_xpu_wr.tx_stride : NULL;
+}
+
+/* Issuer @me's receive work request slot, or NULL without --use-wr. */
+__device__ static void *ft_efa_xpu_rx_wr(int me)
+{
+	return ft_efa_xpu_wr.rx ?
+	       ft_efa_xpu_wr.rx + (size_t) me * ft_efa_xpu_wr.rx_stride : NULL;
+}
+
+/*
+ * The most a kernel keeps in a buffer of its own for a prepared transmit
+ * request (the bandwidth kernel at the work item scope). A provider that needs
+ * more fails the prepare with -FI_ETOOSMALL.
+ */
+#define FT_EFA_XPU_WR_MAX 128
+
+/*
+ * Prepare the transmit operation of @opcode (0 send, 1 write, 2 write with
+ * immediate data, 3 read) into the @wr_len bytes at @wr, with the arguments and
+ * @flags the direct call would take.
+ */
+__device__ static int
+ft_efa_xpu_prep_tx(struct fid_xpu_ep *ep, int opcode, void *buf, size_t len,
+		   void *desc, void *addr, uint64_t remote, uint64_t key,
+		   uint64_t flags, void *wr, size_t wr_len, int scope)
+{
+	struct iovec iov = { buf, len };
+	struct fi_rma_iov rma_iov = { remote, len, key };
+	void *descs[1] = { desc };
+	struct fi_op_msg op_msg;
+	struct fi_op_rma op_rma;
+	struct fi_wr_attr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	if (opcode == 0) {
+		memset(&op_msg, 0, sizeof(op_msg));
+		op_msg.msg.msg_iov = &iov;
+		op_msg.msg.desc = descs;
+		op_msg.msg.iov_count = 1;
+		op_msg.msg.addr = (fi_addr_t) (uintptr_t) addr;
+		op_msg.flags = flags;
+		attr.op_type = FI_OP_SEND;
+		attr.op.msg = &op_msg;
+	} else {
+		memset(&op_rma, 0, sizeof(op_rma));
+		op_rma.msg.msg_iov = &iov;
+		op_rma.msg.desc = descs;
+		op_rma.msg.iov_count = 1;
+		op_rma.msg.addr = (fi_addr_t) (uintptr_t) addr;
+		op_rma.msg.rma_iov = &rma_iov;
+		op_rma.msg.rma_iov_count = 1;
+		op_rma.flags = flags;
+		if (opcode == 2) {
+			op_rma.msg.data = 0x12345678;
+			op_rma.flags |= FI_REMOTE_CQ_DATA;
+		}
+		attr.op_type = opcode == 3 ? FI_OP_READ : FI_OP_WRITE;
+		attr.op.rma = &op_rma;
+	}
+
+	return fi_xpu_wr_prepare(ep, &attr, wr, &wr_len, scope,
+				 ft_efa_xpu_share);
+}
+
+__device__ static int
+ft_efa_xpu_prep_rx(struct fid_xpu_ep *ep, void *buf, size_t len, void *desc,
+		   void *wr, int scope)
+{
+	struct iovec iov = { buf, len };
+	void *descs[1] = { desc };
+	struct fi_op_msg op_msg;
+	struct fi_wr_attr attr;
+	size_t wr_len = ft_efa_xpu_wr.rx_stride;
+
+	memset(&attr, 0, sizeof(attr));
+	memset(&op_msg, 0, sizeof(op_msg));
+	op_msg.msg.msg_iov = &iov;
+	op_msg.msg.desc = descs;
+	op_msg.msg.iov_count = 1;
+	attr.op_type = FI_OP_RECV;
+	attr.op.msg = &op_msg;
+
+	return fi_xpu_wr_prepare(ep, &attr, wr, &wr_len, scope,
+				 ft_efa_xpu_share);
+}
+
+/*
+ * Queue a prepared request and flush it, for the write latency kernel, whose
+ * peer waits for each write. The bandwidth and receive kernels queue a whole
+ * run and flush once at its end: the provider rings a deferred run on its own
+ * once it reaches its batch limit or fills the queue, so a post that waits for
+ * room never waits on requests of its own that were never rung. A group-scope
+ * queue returns the same result to the whole group, so the flush stays
+ * collective.
+ */
+__device__ static int ft_efa_xpu_queue_tx(struct fid_xpu_ep *ep, void *wr,
+					  void *ctx, int scope)
+{
+	int ret;
+
+	ret = fi_xpu_wr_queue_tx(ep, wr, ctx, scope, ft_efa_xpu_share);
+	if (!ret)
+		ret = fi_xpu_tx_flush(ep, 0, scope, ft_efa_xpu_share);
+	return ret;
+}
+
+/*
  * The issuers of a call.
  *
  * A call at a group scope is one operation for the group (fi_xpu(3)), and a
@@ -337,6 +489,7 @@ static int ft_efa_xpu_end(const char *who, struct ft_efa_xpu_status *st,
  * completion, as ginPutLatency_ping does. The host reads the CQ: the kernel
  * waits on @cntr and retries a write that finds no room.
  */
+template <bool use_wr>
 __global__ void ft_efa_xpu_lat_write_kernel(struct fid_xpu_ep *ep, void *addr,
 					    void *recv_buf, void *send_buf,
 					    size_t len, void *desc,
@@ -348,7 +501,21 @@ __global__ void ft_efa_xpu_lat_write_kernel(struct fid_xpu_ep *ep, void *addr,
 {
 	volatile uint8_t *peer_seq = (volatile uint8_t *) recv_buf + len - 1;
 	uint8_t *my_seq = (uint8_t *) send_buf + len - 1;
+	void *wr = use_wr ? ft_efa_xpu_tx_wr(0) : NULL;
 	int posted = 0, ret;
+
+	if (use_wr) {
+		ret = ft_efa_xpu_prep_tx(ep, 1, send_buf, len, desc, addr,
+					 remote, key, 0, wr,
+					 ft_efa_xpu_wr.tx_stride,
+					 FI_XPU_WORK_ITEM);
+		if (ret) {
+			printf("ft_efa_xpu_lat_write: prepare failed: %d\n",
+			       ret);
+			ft_efa_xpu_fail(st);
+			return;
+		}
+	}
 
 	for (int i = 0; i < iters; i++) {
 		uint8_t want = (uint8_t) (seq + (uint32_t) i + 1);
@@ -360,11 +527,18 @@ __global__ void ft_efa_xpu_lat_write_kernel(struct fid_xpu_ep *ep, void *addr,
 
 		*my_seq = want;
 		/* A host CQ read checks the context; see xpu_ctx_account(). */
-		while ((ret = fi_xpu_write(ep, send_buf, len, desc, 0, addr,
-					   remote, key, FT_EFA_XPU_CTX(0, i), 0,
-					   FI_XPU_WORK_ITEM,
-					   ft_efa_xpu_share)) == -FI_EAGAIN)
-			;
+		do {
+			if (use_wr)
+				ret = ft_efa_xpu_queue_tx(ep, wr,
+							  FT_EFA_XPU_CTX(0, i),
+							  FI_XPU_WORK_ITEM);
+			else
+				ret = fi_xpu_write(ep, send_buf, len, desc, 0,
+						   addr, remote, key,
+						   FT_EFA_XPU_CTX(0, i), 0,
+						   FI_XPU_WORK_ITEM,
+						   ft_efa_xpu_share);
+		} while (ret == -FI_EAGAIN);
 		if (ret) {
 			printf("ft_efa_xpu_lat_write: write failed: %d\n", ret);
 			ft_efa_xpu_fail(st);
@@ -407,7 +581,7 @@ int ft_efa_xpu_lat_write_launch(struct fid_xpu_ep *xpu_ep,
 		return -1;
 
 	ft_efa_xpu_mark(false, stream);
-	ft_efa_xpu_lat_write_kernel<<<1, 1, 0, stream>>>(
+	FT_EFA_XPU_LAUNCH(ft_efa_xpu_lat_write_kernel, 1, 1, stream,
 		xpu_ep, dest_addr, recv_buf, send_buf, len, desc,
 		remote_addr, remote_key, seq, iters, is_client, local_only,
 		cntr, st);
@@ -417,23 +591,31 @@ int ft_efa_xpu_lat_write_launch(struct fid_xpu_ep *xpu_ep,
 	return 0;
 }
 
-/* One operation of a bandwidth run: opcode 0 send, 1 write, 2 write with
- * immediate data, 3 read. */
+/* Writes ask for the message rate hint, as NCCL GIN's puts do. */
+__device__ static uint64_t ft_efa_xpu_op_flags(int opcode)
+{
+	return opcode == 1 || opcode == 2 ? FI_EFA_WR_HIGH_PPS : 0;
+}
+
+/*
+ * One operation of a bandwidth run: opcode 0 send, 1 write, 2 write with
+ * immediate data, 3 read.
+ */
 __device__ static int ft_efa_xpu_post_one(int opcode, struct fid_xpu_ep *ep,
 					  void *buf, size_t len, void *desc,
 					  void *addr, uint64_t remote,
 					  uint64_t key, void *ctx, int scope)
 {
-	/* Writes ask for the message rate hint, as NCCL GIN's puts do. */
 	switch (opcode) {
 	case 1:
 		return fi_xpu_write(ep, buf, len, desc, 0, addr, remote, key,
-				    ctx, FI_EFA_WR_HIGH_PPS, scope,
+				    ctx, ft_efa_xpu_op_flags(opcode), scope,
 				    ft_efa_xpu_share);
 	case 2:
 		return fi_xpu_write(ep, buf, len, desc, 0x12345678, addr,
 				    remote, key, ctx,
-				    FI_REMOTE_CQ_DATA | FI_EFA_WR_HIGH_PPS,
+				    FI_REMOTE_CQ_DATA |
+					    ft_efa_xpu_op_flags(opcode),
 				    scope, ft_efa_xpu_share);
 	case 3:
 		return fi_xpu_read(ep, buf, len, desc, addr, remote, key, ctx,
@@ -449,6 +631,7 @@ __device__ static int ft_efa_xpu_post_one(int opcode, struct fid_xpu_ep *ep,
  * the host drains the receive CQ meanwhile, so a post that finds no room is
  * only made again.
  */
+template <bool use_wr>
 __global__ void FT_EFA_XPU_MAX_THREADS ft_efa_xpu_recv_kernel(
 	struct fid_xpu_ep *xpu_ep, void *buf, size_t len, void *desc,
 	int iters, int scope, struct ft_efa_xpu_status *st)
@@ -457,13 +640,30 @@ __global__ void FT_EFA_XPU_MAX_THREADS ft_efa_xpu_recv_kernel(
 	struct fid_xpu_ep *my_ep = ft_efa_xpu_ep_of(xpu_ep, me, scope);
 	int my_ops = ft_efa_xpu_issuer_share(iters, scope);
 	void *my_buf = (char *) buf + (size_t) me * len;
+	void *my_wr = use_wr ? ft_efa_xpu_rx_wr(me) : NULL;
 	int ret;
+
+	if (use_wr) {
+		ret = ft_efa_xpu_prep_rx(my_ep, my_buf, len, desc, my_wr,
+					 scope);
+		if (ret) {
+			printf("ft_efa_xpu_recv: prepare failed: %d\n", ret);
+			ft_efa_xpu_fail(st);
+			return;
+		}
+	}
 
 	for (int i = 0; i < my_ops; i++) {
 		do {
-			ret = fi_xpu_recv(my_ep, my_buf, len, desc, NULL,
-					  FT_EFA_XPU_CTX(me, i), 0, scope,
-					  ft_efa_xpu_share);
+			if (use_wr)
+				ret = fi_xpu_wr_queue_recv(my_ep, my_wr,
+							   FT_EFA_XPU_CTX(me, i),
+							   scope,
+							   ft_efa_xpu_share);
+			else
+				ret = fi_xpu_recv(my_ep, my_buf, len, desc,
+						  NULL, FT_EFA_XPU_CTX(me, i),
+						  0, scope, ft_efa_xpu_share);
 		} while (ret == -FI_EAGAIN && !ft_efa_xpu_failed(st));
 		if (ret) {
 			if (ret != -FI_EAGAIN) {
@@ -472,6 +672,14 @@ __global__ void FT_EFA_XPU_MAX_THREADS ft_efa_xpu_recv_kernel(
 				ft_efa_xpu_fail(st);
 			}
 			return;
+		}
+	}
+
+	if (use_wr) {
+		ret = fi_xpu_recv_flush(my_ep, 0, scope, ft_efa_xpu_share);
+		if (ret) {
+			printf("ft_efa_xpu_recv: flush failed: %d\n", ret);
+			ft_efa_xpu_fail(st);
 		}
 	}
 }
@@ -485,7 +693,7 @@ int ft_efa_xpu_recv_launch(struct fid_xpu_ep *xpu_ep, void *buf, size_t len,
 	if (ft_efa_xpu_begin(__func__, NULL, &st, stream))
 		return -1;
 
-	ft_efa_xpu_recv_kernel<<<blocks, threads, 0, stream>>>(
+	FT_EFA_XPU_LAUNCH(ft_efa_xpu_recv_kernel, blocks, threads, stream,
 		xpu_ep, buf, len, desc, iters, scope, st);
 	if (cudaGetLastError() != cudaSuccess) {
 		cudaFree(st);
@@ -508,6 +716,7 @@ int ft_efa_xpu_finish(void *run, cudaStream_t stream)
  * of completions. It ends once the counter has counted every operation, so its
  * time is the transfer's.
  */
+template <bool use_wr>
 __global__ void FT_EFA_XPU_MAX_THREADS ft_efa_xpu_bw_kernel(
 	struct fid_xpu_ep *xpu_ep, struct fid_xpu_cntr *cntr, int opcode,
 	void *buf, size_t len, void *desc,
@@ -521,14 +730,50 @@ __global__ void FT_EFA_XPU_MAX_THREADS ft_efa_xpu_bw_kernel(
 	void *my_buf = (char *) buf + (size_t) me * len;
 	void *my_addr = (char *) dest_addr + (size_t) me * dest_addr_size;
 	uint64_t my_remote = remote_addr + (uint64_t) me * len;
+	/*
+	 * At the work item scope each thread is its own issuer, so it keeps its
+	 * request in a buffer of its own, which a post reads from L1 rather than
+	 * from device memory. A group-scope call needs the same pointer in every
+	 * thread, so there the request stays in the issuer's slot.
+	 */
+	__align__(16) unsigned char local_wr[FT_EFA_XPU_WR_MAX];
+	void *my_wr = !use_wr ? NULL :
+		      scope == FI_XPU_WORK_ITEM ? (void *) local_wr :
+						  ft_efa_xpu_tx_wr(me);
 	int ret;
+
+	if (use_wr) {
+		ret = ft_efa_xpu_prep_tx(my_ep, opcode, my_buf, len, desc,
+					 my_addr, my_remote, remote_key,
+					 ft_efa_xpu_op_flags(opcode), my_wr,
+					 my_wr == local_wr ? sizeof(local_wr) :
+					 ft_efa_xpu_wr.tx_stride, scope);
+		if (ret) {
+			printf("ft_efa_xpu_bw: prepare failed: %d\n", ret);
+			ft_efa_xpu_fail(st);
+		}
+	}
+	/* The block meets every round, so it leaves together. */
+	if (use_wr && __syncthreads_or(ft_efa_xpu_failed(st)))
+		return;
 
 	for (int i = 0; i < my_ops; i++) {
 		do {
-			ret = ft_efa_xpu_post_one(opcode, my_ep, my_buf, len,
-						  desc, my_addr, my_remote,
-						  remote_key,
-						  FT_EFA_XPU_CTX(me, i), scope);
+			/*
+			 * The template picks the path, so each instance
+			 * carries one: the other would cost it registers.
+			 */
+			if (use_wr)
+				ret = fi_xpu_wr_queue_tx(my_ep, my_wr,
+							 FT_EFA_XPU_CTX(me, i),
+							 scope,
+							 ft_efa_xpu_share);
+			else
+				ret = ft_efa_xpu_post_one(opcode, my_ep, my_buf,
+							  len, desc, my_addr,
+							  my_remote, remote_key,
+							  FT_EFA_XPU_CTX(me, i),
+							  scope);
 		} while (ret == -FI_EAGAIN && !ft_efa_xpu_failed(st));
 		if (ret && ret != -FI_EAGAIN) {
 			printf("ft_efa_xpu_bw: post %d failed: %d\n", i, ret);
@@ -536,6 +781,15 @@ __global__ void FT_EFA_XPU_MAX_THREADS ft_efa_xpu_bw_kernel(
 		}
 		if (__syncthreads_or(ft_efa_xpu_failed(st)))
 			return;
+	}
+
+	if (use_wr) {
+		ret = fi_xpu_tx_flush(my_ep, 0, scope, ft_efa_xpu_share);
+		if (ret) {
+			printf("ft_efa_xpu_bw: flush failed: %d\n", ret);
+			ft_efa_xpu_fail(st);
+			return;
+		}
 	}
 
 	if (ft_efa_xpu_cntr_wait(cntr, st->cntr_base + iters, st->err_base,
@@ -557,7 +811,7 @@ int ft_efa_xpu_bw_launch(struct fid_xpu_ep *xpu_ep,
 		return -1;
 
 	ft_efa_xpu_mark(false, stream);
-	ft_efa_xpu_bw_kernel<<<blocks, threads, 0, stream>>>(
+	FT_EFA_XPU_LAUNCH(ft_efa_xpu_bw_kernel, blocks, threads, stream,
 		xpu_ep, cntr, opcode, buf, len, desc, dest_addr,
 		dest_addr_size, remote_addr, remote_key, iters, scope, st);
 	ft_efa_xpu_mark(true, stream);
@@ -613,6 +867,36 @@ __global__ void ft_efa_xpu_scope_reject_kernel(
 		printf("fi_xpu_read at scope %d: %d, expected %d\n", scope, ret,
 		       -FI_EOPNOTSUPP);
 		fails++;
+	}
+
+	/* With --use-wr, the work request calls too. */
+	if (ft_efa_xpu_wr.tx) {
+		void *tx_wr = ft_efa_xpu_tx_wr(0);
+		void *rx_wr = ft_efa_xpu_rx_wr(0);
+		const char *what[5] = { "fi_xpu_wr_prepare",
+					"fi_xpu_wr_queue_tx",
+					"fi_xpu_wr_queue_recv",
+					"fi_xpu_tx_flush",
+					"fi_xpu_recv_flush" };
+		int rets[5];
+
+		rets[0] = ft_efa_xpu_prep_tx(xpu_ep, 0, buf, len, desc,
+					     dest_addr, 0, 0, 0, tx_wr,
+					     ft_efa_xpu_wr.tx_stride, scope);
+		rets[1] = fi_xpu_wr_queue_tx(xpu_ep, tx_wr, NULL, scope,
+					     ft_efa_xpu_share);
+		rets[2] = fi_xpu_wr_queue_recv(xpu_ep, rx_wr, NULL, scope,
+					       ft_efa_xpu_share);
+		rets[3] = fi_xpu_tx_flush(xpu_ep, 0, scope, ft_efa_xpu_share);
+		rets[4] = fi_xpu_recv_flush(xpu_ep, 0, scope,
+					    ft_efa_xpu_share);
+		for (int i = 0; i < 5; i++) {
+			if (rets[i] == -FI_EOPNOTSUPP)
+				continue;
+			printf("%s at scope %d: %d, expected %d\n", what[i],
+			       scope, rets[i], -FI_EOPNOTSUPP);
+			fails++;
+		}
 	}
 
 	st->failures = fails;
